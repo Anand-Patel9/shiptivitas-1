@@ -7,12 +7,13 @@ import './Board.css';
 export default class Board extends React.Component {
   constructor(props) {
     super(props);
-    const clients = this.getClients();
+    // Every shipping request starts in the backlog.
+    const clients = this.getClients().map(client => ({ ...client, status: 'backlog' }));
     this.state = {
       clients: {
-        backlog: clients.filter(client => !client.status || client.status === 'backlog'),
-        inProgress: clients.filter(client => client.status && client.status === 'in-progress'),
-        complete: clients.filter(client => client.status && client.status === 'complete'),
+        backlog: clients,
+        inProgress: [],
+        complete: [],
       }
     }
     this.swimlanes = {
@@ -21,6 +22,58 @@ export default class Board extends React.Component {
       complete: React.createRef(),
     }
   }
+  componentDidMount() {
+    const containers = Object.keys(this.swimlanes).map(lane => this.swimlanes[lane].current);
+    this.drake = Dragula(containers, { revertOnSpill: true });
+
+    // Remember where the card started, so the DOM can be put back before React re-renders.
+    this.drake.on('drag', card => {
+      this.originalNextSibling = card.nextSibling;
+    });
+
+    this.drake.on('drop', (card, target, source, sibling) => {
+      const id = card.dataset.id;
+      const targetLane = this.getLaneName(target);
+      const beforeId = sibling ? sibling.dataset.id : null;
+
+      // Dragula has moved the node itself. Undo that and let React make the move from state.
+      source.insertBefore(card, this.originalNextSibling);
+      this.moveCard(id, targetLane, beforeId);
+    });
+  }
+
+  componentWillUnmount() {
+    this.drake.destroy();
+  }
+
+  getLaneName(element) {
+    return Object.keys(this.swimlanes).find(lane => this.swimlanes[lane].current === element);
+  }
+
+  moveCard(id, targetLane, beforeId) {
+    const statuses = { backlog: 'backlog', inProgress: 'in-progress', complete: 'complete' };
+
+    this.setState(({ clients }) => {
+      const lanes = {};
+      let movedClient;
+      Object.keys(clients).forEach(lane => {
+        lanes[lane] = clients[lane].filter(client => {
+          if (client.id !== id) return true;
+          movedClient = client;
+          return false;
+        });
+      });
+
+      const index = lanes[targetLane].findIndex(client => client.id === beforeId);
+      lanes[targetLane].splice(
+        index === -1 ? lanes[targetLane].length : index,
+        0,
+        { ...movedClient, status: statuses[targetLane] }
+      );
+      return { clients: lanes };
+    });
+  }
+
   getClients() {
     return [
       ['1','Stark, White and Abbott','Cloned Optimal Architecture', 'in-progress'],
