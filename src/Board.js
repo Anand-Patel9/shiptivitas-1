@@ -4,18 +4,31 @@ import 'dragula/dist/dragula.css';
 import Swimlane from './Swimlane';
 import './Board.css';
 
+const API_URL = 'http://localhost:3001/api/v1/clients';
+const STATUSES = { backlog: 'backlog', inProgress: 'in-progress', complete: 'complete' };
+
+// Turn the flat list from the API into swimlanes, ordered by priority
+function toLanes(clients) {
+  const lanes = {};
+  Object.keys(STATUSES).forEach(lane => {
+    lanes[lane] = clients
+      .filter(client => client.status === STATUSES[lane])
+      .sort((a, b) => a.priority - b.priority)
+      // Dragula reads ids back from the DOM as strings
+      .map(client => ({ ...client, id: String(client.id) }));
+  });
+  return lanes;
+}
+
 export default class Board extends React.Component {
   constructor(props) {
     super(props);
-    // Every shipping request starts in the backlog.
-    const clients = this.getClients().map(client => ({ ...client, status: 'backlog' }));
     this.state = {
-      clients: {
-        backlog: clients,
-        inProgress: [],
-        complete: [],
-      }
+      clients: toLanes([]),
+      error: null,
     }
+    // Saves are sent one at a time, in the order the cards were moved
+    this.saveQueue = Promise.resolve();
     this.swimlanes = {
       backlog: React.createRef(),
       inProgress: React.createRef(),
@@ -23,6 +36,9 @@ export default class Board extends React.Component {
     }
   }
   componentDidMount() {
+    this.isActive = true;
+    this.loadClients();
+
     const containers = Object.keys(this.swimlanes).map(lane => this.swimlanes[lane].current);
     this.drake = Dragula(containers, { revertOnSpill: true });
 
@@ -43,6 +59,7 @@ export default class Board extends React.Component {
   }
 
   componentWillUnmount() {
+    this.isActive = false;
     this.drake.destroy();
   }
 
@@ -50,59 +67,65 @@ export default class Board extends React.Component {
     return Object.keys(this.swimlanes).find(lane => this.swimlanes[lane].current === element);
   }
 
-  moveCard(id, targetLane, beforeId) {
-    const statuses = { backlog: 'backlog', inProgress: 'in-progress', complete: 'complete' };
-
-    this.setState(({ clients }) => {
-      const lanes = {};
-      let movedClient;
-      Object.keys(clients).forEach(lane => {
-        lanes[lane] = clients[lane].filter(client => {
-          if (client.id !== id) return true;
-          movedClient = client;
-          return false;
-        });
-      });
-
-      const index = lanes[targetLane].findIndex(client => client.id === beforeId);
-      lanes[targetLane].splice(
-        index === -1 ? lanes[targetLane].length : index,
-        0,
-        { ...movedClient, status: statuses[targetLane] }
-      );
-      return { clients: lanes };
+  request(url, options) {
+    return fetch(url, options).then(response => {
+      if (!response.ok) {
+        throw new Error(`Request failed with status ${response.status}`);
+      }
+      return response.json();
     });
   }
 
-  getClients() {
-    return [
-      ['1','Stark, White and Abbott','Cloned Optimal Architecture', 'in-progress'],
-      ['2','Wiza LLC','Exclusive Bandwidth-Monitored Implementation', 'complete'],
-      ['3','Nolan LLC','Vision-Oriented 4Thgeneration Graphicaluserinterface', 'backlog'],
-      ['4','Thompson PLC','Streamlined Regional Knowledgeuser', 'in-progress'],
-      ['5','Walker-Williamson','Team-Oriented 6Thgeneration Matrix', 'in-progress'],
-      ['6','Boehm and Sons','Automated Systematic Paradigm', 'backlog'],
-      ['7','Runolfsson, Hegmann and Block','Integrated Transitional Strategy', 'backlog'],
-      ['8','Schumm-Labadie','Operative Heuristic Challenge', 'backlog'],
-      ['9','Kohler Group','Re-Contextualized Multi-Tasking Attitude', 'backlog'],
-      ['10','Romaguera Inc','Managed Foreground Toolset', 'backlog'],
-      ['11','Reilly-King','Future-Proofed Interactive Toolset', 'complete'],
-      ['12','Emard, Champlin and Runolfsdottir','Devolved Needs-Based Capability', 'backlog'],
-      ['13','Fritsch, Cronin and Wolff','Open-Source 3Rdgeneration Website', 'complete'],
-      ['14','Borer LLC','Profit-Focused Incremental Orchestration', 'backlog'],
-      ['15','Emmerich-Ankunding','User-Centric Stable Extranet', 'in-progress'],
-      ['16','Willms-Abbott','Progressive Bandwidth-Monitored Access', 'in-progress'],
-      ['17','Brekke PLC','Intuitive User-Facing Customerloyalty', 'complete'],
-      ['18','Bins, Toy and Klocko','Integrated Assymetric Software', 'backlog'],
-      ['19','Hodkiewicz-Hayes','Programmable Systematic Securedline', 'backlog'],
-      ['20','Murphy, Lang and Ferry','Organized Explicit Access', 'backlog'],
-    ].map(companyDetails => ({
-      id: companyDetails[0],
-      name: companyDetails[1],
-      description: companyDetails[2],
-      status: companyDetails[3],
-    }));
+  loadClients() {
+    // Waits for any pending saves, so it never shows out-of-date positions
+    this.saveQueue = this.saveQueue
+      .then(() => this.request(API_URL))
+      .then(clients => {
+        if (this.isActive) this.setState({ clients: toLanes(clients) });
+      })
+      .catch(() => {
+        if (this.isActive) {
+          this.setState({ error: 'Could not load shipping requests. Start the API server, then refresh.' });
+        }
+      });
   }
+
+  moveCard(id, targetLane, beforeId) {
+    const lanes = {};
+    let movedClient;
+    Object.keys(this.state.clients).forEach(lane => {
+      lanes[lane] = this.state.clients[lane].filter(client => {
+        if (client.id !== id) return true;
+        movedClient = client;
+        return false;
+      });
+    });
+
+    const found = lanes[targetLane].findIndex(client => client.id === beforeId);
+    const index = found === -1 ? lanes[targetLane].length : found;
+    const status = STATUSES[targetLane];
+    lanes[targetLane].splice(index, 0, { ...movedClient, status });
+
+    // Show the move straight away, then save it
+    this.setState({ clients: lanes, error: null });
+    this.saveClient(id, status, index + 1);
+  }
+
+  saveClient(id, status, priority) {
+    this.saveQueue = this.saveQueue
+      .then(() => this.request(`${API_URL}/${id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status, priority }),
+      }))
+      .catch(() => {
+        if (!this.isActive) return;
+        this.setState({ error: 'Could not save that move. The board shows the last saved order.' });
+        // Put the board back to what the database holds
+        this.loadClients();
+      });
+  }
+
   renderSwimlane(name, clients, ref) {
     return (
       <Swimlane name={name} clients={clients} dragulaRef={ref}/>
@@ -113,6 +136,9 @@ export default class Board extends React.Component {
     return (
       <div className="Board">
         <div className="container-fluid">
+          {this.state.error && (
+            <div className="alert alert-danger" role="alert">{this.state.error}</div>
+          )}
           <div className="row">
             <div className="col-md-4">
               {this.renderSwimlane('Backlog', this.state.clients.backlog, this.swimlanes.backlog)}
